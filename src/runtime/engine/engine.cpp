@@ -174,10 +174,12 @@ EngineOptions with_expert_options(EngineOptions options) {
         throw std::invalid_argument("--expert-token-alpha requires --experts-per-token on Qwen "
                                     "MoE without --expert-route-bias");
     }
-    if ((!hybrid.mirror.empty() || hybrid.direct == ExpertDirect::On) &&
-        options.expert_residency != ExpertResidency::Disk) {
-        throw std::invalid_argument(
-            "--expert-mirror and --expert-direct on require --expert-residency disk");
+    if (!hybrid.mirror.empty() && options.expert_residency != ExpertResidency::Disk &&
+        options.expert_residency != ExpertResidency::Host) {
+        throw std::invalid_argument("--expert-mirror requires --expert-residency disk or host");
+    }
+    if (hybrid.direct == ExpertDirect::On && options.expert_residency != ExpertResidency::Disk) {
+        throw std::invalid_argument("--expert-direct on requires --expert-residency disk");
     }
     if (hybrid.host_bytes && options.expert_residency != ExpertResidency::Host) {
         throw std::invalid_argument("--expert-host-mib requires --expert-residency host");

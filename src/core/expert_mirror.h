@@ -19,7 +19,7 @@ inline constexpr std::uint64_t kExpertMirrorStripe = 1ULL << 20;
 
 // 0: the artifact's copy, 1: the mirror's.
 [[nodiscard]] constexpr std::size_t expert_mirror_copy(std::uint64_t offset) noexcept {
-    return static_cast<std::size_t>((offset / kExpertMirrorStripe) & 1U);
+    return ((offset / kExpertMirrorStripe) % 3ULL) == 2ULL ? 1U : 0U;
 }
 
 // The mirror copies of `files` in `directory`: each the same file name, a regular file of the same

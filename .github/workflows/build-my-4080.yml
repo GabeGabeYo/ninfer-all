@@ -1,0 +1,85 @@
+name: Build My 4080 (host+mirror)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install CUDA 13.4.3
+        env:
+          CUDA_VERSION: '13.4.3'
+        run: |
+          $short = '13.4'
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda.exe'
+          $url = "https://developer.download.nvidia.com/compute/cuda/$env:CUDA_VERSION/network_installers/cuda_$($env:CUDA_VERSION)_windows_x86_64_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $pkgs = @('nvcc','crt','nvvm','cudart','cublas','cublas_dev','nvtx','thrust','cuda_profiler_api','cuobjdump') | ForEach-Object { "${_}_$short" }
+          $p = Start-Process $installer -ArgumentList (@('-s') + $pkgs) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA install failed: $($p.ExitCode)" }
+          $cuda = "${env:ProgramFiles}\NVIDIA GPU Computing Toolkit\CUDA\v$short"
+          python .github/scripts/fetch-cuda-license.py --version $env:CUDA_VERSION --output "$cuda/EULA.txt"
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+          "$cuda\bin" >> $env:GITHUB_PATH
+
+      - name: Import VS 2022
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $Matches[1] -notin 'CUDA_PATH','VCPKG_ROOT') {
+              if ($before[$Matches[1]] -cne $Matches[2]) { "$($Matches[1])=$($Matches[2])" >> $env:GITHUB_ENV }
+            }
+          }
+
+      - name: Read vcpkg baseline
+        id: vcpkg
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          "baseline=$baseline" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ steps.vcpkg.outputs.baseline }}
+          path: .vcpkg
+
+      - name: Fetch WebUI
+        shell: bash
+        run: |
+          webui="$(scripts/fetch-webui.sh | sed -n 's/^configure with -DNINFER_WEBUI_DIR=//p')"
+          echo "NINFER_WEBUI_DIR=$(cygpath -m "$webui")" >> "$GITHUB_ENV"
+
+      - name: Configure & Build (sm_89 only)
+        run: |
+          cmake -DNINFER_MEDIA_SOURCES_DIR=third_party/media-sources -DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS -P cmake/FetchMediaSources.cmake
+          & .\.vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_TOOLCHAIN_FILE=$pwd/.vcpkg/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_HOST_TRIPLET=x64-windows `
+            "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH/bin/nvcc.exe" `
+            -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PTX=OFF -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
+            -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=OFF "-DNINFER_WEBUI_DIR=$env:NINFER_WEBUI_DIR"
+          if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+          cmake --build build-release -j 4 --target ninfer ninfer-serve
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ninfer-4080-host-mirror
+          path: |
+            build-release/ninfer.exe
+            build-release/ninfer-serve.exe
+            build-release/**/*.dll
